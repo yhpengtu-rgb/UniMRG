@@ -1,0 +1,68 @@
+{
+  "source_config_sha256": "2b512bed688956743f2071af71f241b267c435e2e4cd4bc49c636bd8e532cb68",
+  "model": {
+    "type": "src.models.harmon_dev.HarmonDev",
+    "tokenizer": {
+      "type": "transformers.models.auto.tokenization_auto.AutoTokenizer.from_pretrained",
+      "trust_remote_code": true,
+      "padding_side": "right"
+    },
+    "prompt_template": {
+      "SYSTEM": "<|im_start|>system\n{system}<|im_end|>\n",
+      "INSTRUCTION": "<|im_start|>user\n{input}<|im_end|>\n<|im_start|>assistant\n",
+      "SUFFIX": "<|im_end|>",
+      "SUFFIX_AS_EOS": true,
+      "SEP": "\n",
+      "STOP_WORDS": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ]
+    },
+    "vae": {
+      "type": "src.models.mar.vae.AutoencoderKL",
+      "embed_dim": 16,
+      "ch_mult": [
+        1,
+        1,
+        2,
+        2,
+        4
+      ]
+    },
+    "vae_scale": 0.2325,
+    "llm": {
+      "type": "transformers.models.auto.auto_factory._BaseAutoModelClass.from_pretrained",
+      "torch_dtype": "torch.bfloat16",
+      "attn_implementation": "sdpa"
+    },
+    "mar": {
+      "type": "src.models.mar.mar.mar_huge",
+      "img_size": 256,
+      "vae_stride": 16,
+      "patch_size": 1,
+      "vae_embed_dim": 16,
+      "mask_ratio_min": 0.7,
+      "label_drop_prob": 0.1,
+      "class_num": 1000,
+      "attn_dropout": 0.1,
+      "proj_dropout": 0.1,
+      "buffer_size": 64,
+      "diffloss_d": 12,
+      "diffloss_w": 1536,
+      "num_sampling_steps": "100",
+      "diffusion_batch_mul": 4,
+      "grad_checkpointing": true
+    },
+    "freeze_llm": false,
+    "freeze_mar_encoder": false,
+    "freeze_proj_in": false,
+    "freeze_mar_decoder": false,
+    "freeze_proj_out": false,
+    "loss_weights": {
+      "image2text": 1.0,
+      "depth": 1.0,
+      "recon": 1.0,
+      "mask": 1.0
+    }
+  }
+}

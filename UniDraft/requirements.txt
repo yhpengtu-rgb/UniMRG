@@ -1,0 +1,4 @@
+-r ../Harmon/requirements.txt
+peft==0.13.2
+tokenizers==0.20.3
+huggingface-hub==0.25.2

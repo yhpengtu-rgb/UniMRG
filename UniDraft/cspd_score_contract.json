@@ -1,0 +1,14 @@
+{
+  "schema": "v8-cspd-block-position-v1",
+  "source": "CSpD/spec_decode/spec_decode_runner.py::DistributionProcessor and SpecDecodeRunner.run",
+  "sampler": "shared pretrained target DiffLoss, DDPM, same indexed initial and transition noise",
+  "proposal": "parallel union-of-future-round positions from shared core and residual target conditioning",
+  "verification": "one target view at block start; newly proposed positions remain masked",
+  "acceptance": "original judge_accept algebra per position; temperature 42; FP32 log-space",
+  "correction": "per-position original Gaussian residual rejection sampling algebra, untempered residual as upstream; no second DDPM100",
+  "residual_cap": "100 iterations; unresolved positions raise, never return silent zeros",
+  "context_is_approximate": true,
+  "proposal_differs_from_original_sequential_MAR_draft": true,
+  "unbiased_distribution_guarantee": false,
+  "quality_gate": "paired full task evaluation and matched block-native ablation required"
+}

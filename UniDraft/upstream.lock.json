@@ -1,0 +1,19 @@
+{
+  "repositories": {
+    "dflash": {
+      "url": "https://github.com/z-lab/dflash",
+      "commit": "07ebd93db9f472af339b644bb70221ad8428328a"
+    },
+    "CSpD": {
+      "url": "https://github.com/MarkXCloud/CSpD",
+      "commit": "d91f721ab15307df17215d21f31ddb9159add238"
+    }
+  },
+  "files": {
+    "dflash/dflash/model.py": "f55b7fe0a4c0b3073e0f9cdce547cce29f4b8e2168c4d2818760007c43b7651e",
+    "dflash/LICENSE": "6fd2aebd899c0b48ea9abb845aef043c6dadff00a6726a10a1bc32db528a5422",
+    "CSpD/spec_decode/spec_decode_runner.py": "dc4a83a6628e432d4a35c2e8bfad24032ef3b3ea415d7575370ba055f78bc8e5",
+    "CSpD/diffusion/gaussian_diffusion.py": "7d41a049e5161f9866609d2ae9bfa4c61dc09869a98bff90109f59e65e1d833b",
+    "CSpD/LICENSE": "4b430d14668d5458233982e75cfc22fcd8329acf310600d7e29320084bfff662"
+  }
+}
