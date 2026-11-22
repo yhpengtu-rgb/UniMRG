@@ -1,0 +1,14 @@
+{
+  "version": "shared-calibrated-gaussian-v3",
+  "target": "actual DDPM p_mean_variance, native CFG and time mapping",
+  "proposal": "shared-feature diagonal Gaussian prior; affine reverse transitions",
+  "calibration": "last committed stochastic target kernel, next proposal round only",
+  "verification": "adaptive product or mean-reflection/variance coupling",
+  "residual": "scalar Gaussian positive residual, 44 CDF bisections in float64",
+  "terminal": "target deterministic mean at t=0; no Gaussian acceptance",
+  "initial_noise": "position-indexed native dtype",
+  "proposal_noise": "image/round BLAKE2b uint64 namespace, offset 4000000",
+  "coupling_uniforms": "offset 2000000, independent columns for mean/coordinate/residual draws",
+  "outer_context": "block-native; full native context when every round is warmed",
+  "precision": "BF16 target/core; float32 proposal head; exactness theorem assumes real arithmetic"
+}
