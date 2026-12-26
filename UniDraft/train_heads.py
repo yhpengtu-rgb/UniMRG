@@ -1,24 +1,32 @@
 """Fit the Gaussian head on native teachers while the shared core stays frozen."""
 
-from collections import defaultdict
 import os
+from collections import defaultdict
 from pathlib import Path
+
 import torch
 from torch import nn
 from torch.nn import functional as F
+
 from .cli import parser
 from .data import Trajectories
-from .gaussian import GaussianHead, coefficients
+from .gaussian import GaussianHead, coefficients, guided_features
 from .native import digest, seed_all
-from .protocol import constants, DEFAULTS, DRAFT_FORMAT, resolve_protocol, validate_target
-from .runtime import load_target, load_draft, require_experiment_output, write
-from .upstream import provenance
+from .protocol import (
+    DEFAULTS,
+    DRAFT_FORMAT,
+    constants,
+    provenance,
+    resolve_protocol,
+    validate_target,
+)
+from .runtime import load_draft, load_target, require_experiment_output, write
 
 
-def pool(path, metadata, draft, limit):
+def pool(path, metadata, draft):
     meta, rows = Trajectories._load(path, "train", "native_teacher")
     validate_target(meta["target"], metadata)
-    if meta["upstream"] != provenance() or list(draft.settings.text_layers) != meta["text_layers"]:
+    if meta["upstream"] != provenance() or not set(draft.settings.text_layers).issubset(meta["text_layers"]):
         raise ValueError("Teacher source or feature layers differ")
     unique = {row["_path"]: row for row in rows if row["task"] == "image"}
     groups = defaultdict(list)
@@ -26,7 +34,7 @@ def pool(path, metadata, draft, limit):
         file = Path(row["file"])
         source = str(file.parent / file.stem.split("_")[1])
         groups[source].append(row)
-    sources = list(groups)[: limit or None]
+    sources = list(groups)
     if len(sources) < 2:
         raise ValueError("Gaussian head needs at least two independent source groups")
     validation = set(sources[-max(1, len(sources) // 4) :])
@@ -42,7 +50,7 @@ def collect(target, draft, args, metadata):
     directory = args.output_dir / "cache"
     directory.mkdir()
     records = []
-    rows = pool(args.manifest, metadata, draft, args.limit)
+    rows = pool(args.manifest, metadata, draft)
     for index, (row, split, source) in enumerate(rows):
         raw = torch.load(row["_path"], map_location="cpu", weights_only=False, mmap=True)
         data = {
@@ -56,17 +64,18 @@ def collect(target, draft, args, metadata):
         if int(data["rounds"]) != args.rounds or float(data["cfg"]) != args.cfg:
             raise ValueError("Image teacher grid/CFG differs")
         expand = lambda x: torch.cat((x, x)) if data["cfg"] != 1 else x
+        selected = expand(data["selected"])
         z = draft.image(
             data["features"],
             expand(data["tokens"]),
             expand(data["mask"]),
-            expand(data["selected"]),
+            selected,
             data["round_id"],
             data["rounds"],
             data["shape"],
         ).flatten(0, 1)
         n = len(data["labels"])
-        feature = data["cfg"] * z[:n] + (1 - data["cfg"]) * z[n:] if data["cfg"] != 1 else z
+        feature = guided_features(z, n, data["cfg"])
         head, c = target.mar.diffloss, data["target_conditioning"]
         diffusion = head.gen_diffusion
         generator = torch.Generator(device=target.device).manual_seed(args.seed + index * 100003)
@@ -91,8 +100,7 @@ def collect(target, draft, args, metadata):
             stds.append(s)
             x = m + s * torch.randn(x.shape, device=target.device, generator=generator) * (step > 0)
         cached = {
-            k: torch.stack(v, 1).flip(1).cpu()
-            for k, v in [("x", states), ("mean", means), ("std", stds)]
+            k: torch.stack(v, 1).flip(1).cpu() for k, v in [("x", states), ("mean", means), ("std", stds)]
         }
         cached.update(feature=feature.float().cpu(), labels=data["labels"].float().cpu())
         path = directory / f"image_{index:06d}.pt"
@@ -116,9 +124,7 @@ def collect(target, draft, args, metadata):
 def copy_bound(pm, ps, qm, qs):
     total = ps.square() + qs.square()
     log_bc2 = ps.log() + qs.log() - total.log() + 0.6931471805599453
-    overlap = lambda value: (
-        1 - (-torch.expm1(value.clamp_max(0))).clamp_min(1e-12).sqrt()
-    ).clamp_min(0)
+    overlap = lambda value: (1 - (-torch.expm1(value.clamp_max(0))).clamp_min(1e-12).sqrt()).clamp_min(0)
     product = overlap(log_bc2 - (pm - qm).square() / (2 * total)).prod(-1)
     variance = overlap(log_bc2).prod(-1)
     distance = (((pm - qm) / qs).square().sum(-1).clamp_min(1e-12)).sqrt()
@@ -142,7 +148,7 @@ def fit_image(target, records, args):
     xx = (x - center) / scale
     covariance = xx.T.double() @ xx.double() / len(x)
     cross = (y - bias).T.double() @ xx.double() / len(x)
-    ridge = 0.1 * covariance.trace() / len(covariance)
+    ridge = (0.1 * covariance.trace() / len(covariance)).clamp_min(1e-12)
     chol = torch.linalg.cholesky(
         covariance + ridge * torch.eye(len(covariance), device=x.device, dtype=torch.float64)
     )
@@ -169,17 +175,14 @@ def fit_image(target, records, args):
             .clamp(-6, 6)
             .exp()
         )
-        x0, m0, s0 = [part[k][indices, anchor] for k in ["x", "mean", "std"]]
+        x0, m0, s0 = [part[k][indices, anchor] for k in ("x", "mean", "std")]
         a0, _, q0 = coefficients(beta, bars, previous, anchor, torch.zeros_like(v), v)
         rho = previous[anchor, None].sqrt() - a0 * bars[anchor, None].sqrt()
-        mean = (m0 - a0 * x0) / rho
+        mean, scale_factor = (m0 - a0 * x0) / rho, s0 / q0
         a, b, std = coefficients(beta, bars, previous, future, mean, v)
-        return 1 - copy_bound(
-            part["mean"][indices, future],
-            part["std"][indices, future],
-            a * part["x"][indices, future] + b,
-            std * s0 / q0,
-        )
+        pm, ps = part["mean"][indices, future], part["std"][indices, future]
+        qm, qs = a * part["x"][indices, future] + b, std * scale_factor
+        return 1 - copy_bound(pm, ps, qm, qs)
 
     generator = torch.Generator(device=x.device).manual_seed(args.seed + 19)
     vi = torch.arange(len(data["validation"]["x"]), device=x.device).repeat_interleave(8)
@@ -198,7 +201,8 @@ def fit_image(target, records, args):
         ) / len(vi)
 
     global_delta, best_shared, history = None, None, []
-    for shared in [False, True]:
+    # 先求全局方差偏置，再用它初始化条件方差层。
+    for shared in (False, True):
         model = (
             nn.Linear(x.shape[1], y.shape[1], device=x.device)
             if shared
@@ -222,7 +226,13 @@ def fit_image(target, records, args):
                         else model.detach().clone()
                     )
                 history.append(
-                    dict(task="image", shared=shared, step=step, validation_copy_loss=value)
+                    dict(
+                        task="image",
+                        shared=shared,
+                        step=step,
+                        validation_loss=value,
+                        objective="copy",
+                    )
                 )
             if step == args.iterations:
                 break
@@ -257,16 +267,15 @@ def fit_image(target, records, args):
 
 
 def main():
-    args = parser("train").parse_args()
-    if not args.draft_checkpoint or not args.manifest or not args.output_dir or args.iterations < 1:
-        raise ValueError(
-            "Head fitting requires a base draft, teacher manifest, fresh output directory and positive iterations"
-        )
+    options = parser("head")
+    args = options.parse_args()
+    if args.iterations < 1:
+        options.error("Head fitting requires positive iterations")
     if int(os.environ.get("WORLD_SIZE", 1)) != 1:
         raise ValueError("Frozen-core head fitting uses one GPU; launch without torchrun")
     torch.set_num_threads(1)
     torch.cuda.set_device(0)
-    seed_all(args.seed if args.seed is not None else 42, torch)
+    seed_all(42, torch)
     source = torch.load(args.draft_checkpoint, map_location="cpu", weights_only=False, mmap=True)
     resolve_protocol(args, source)
     require_experiment_output(args.output_dir)
@@ -287,12 +296,8 @@ def main():
     )
     metadata = dict(metadata, inference_protocol=profile)
     # Preserve the frozen source core's full stored precision; fit heads only.
-    state = {
-        k: v for k, v in source["draft"].items() if not k.startswith(("gaussian.", "text_head."))
-    }
-    state.update(
-        {"gaussian." + k: v.detach().cpu() for k, v in draft.gaussian.state_dict().items()}
-    )
+    state = {k: v for k, v in source["draft"].items() if not k.startswith(("gaussian.", "text_head."))}
+    state.update({"gaussian." + k: v.detach().cpu() for k, v in draft.gaussian.state_dict().items()})
     torch.save(
         dict(
             format=DRAFT_FORMAT,

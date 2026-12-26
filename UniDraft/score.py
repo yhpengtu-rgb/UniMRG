@@ -5,11 +5,13 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from unittest.mock import patch
-import UniDraft
+
 import score_pixel
+
+import UniDraft
 
 score_pixel.__doc__ = __doc__
 

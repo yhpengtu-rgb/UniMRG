@@ -1,9 +1,11 @@
 """Shared-feature Gaussian proposals, verified against the actual DDPM kernels."""
 
 import hashlib
+
 import torch
 from torch import nn
-from .continuous import Distribution
+
+from .mar import Distribution
 
 
 class GaussianHead(nn.Module):
@@ -41,25 +43,48 @@ def affine_scan(slope, intercept, initial):
         slope, intercept = (
             torch.cat((slope[:, :stride], slope[:, stride:] * slope[:, :-stride]), 1),
             torch.cat(
-                (
-                    intercept[:, :stride],
-                    slope[:, stride:] * intercept[:, :-stride] + intercept[:, stride:],
-                ),
-                1,
+                (intercept[:, :stride], slope[:, stride:] * intercept[:, :-stride] + intercept[:, stride:]), 1
             ),
         )
         stride *= 2
     return slope * initial[:, None] + intercept
 
 
+def guided_features(features, count, cfg):
+    return cfg * features[:count] + (1 - cfg) * features[count:] if cfg != 1 else features
+
+
+def target_kernel(head, condition, cfg):
+    count = len(condition) // (2 if cfg != 1 else 1)
+
+    def transition(x, t, positions):
+        if cfg != 1:
+            selected = torch.cat((condition[:count][positions], condition[count:][positions]))
+            values, times = torch.cat((x, x)), torch.cat((t, t))
+            model = head.net.forward_with_cfg
+            kwargs = dict(c=selected, cfg_scale=cfg)
+        else:
+            values, times, model = x, t, head.net.forward
+            kwargs = dict(c=condition[positions])
+        p = head.gen_diffusion.p_mean_variance(model, values, times, clip_denoised=False, model_kwargs=kwargs)
+        return p["mean"][: len(x)], p["variance"][: len(x)].sqrt()
+
+    return transition
+
+
 @torch.inference_mode()
 def sample_gaussian(
-    diffusion, target, mean, variance, initial, *, lookahead=8, seed=42, coupling=None
+    diffusion,
+    target,
+    mean,
+    variance,
+    initial,
+    *,
+    lookahead=8,
+    seed=42,
 ):
-    if coupling is None:
-        from .gaussian_cuda import cuda_couple
+    from .gaussian_cuda import cuda_couple
 
-        coupling = cuda_couple
     device = initial.device
     count, channels = initial.shape
     steps = diffusion.num_timesteps
@@ -76,11 +101,7 @@ def sample_gaussian(
     generator = lambda offset: torch.Generator(device=device).manual_seed(
         (seed + offset) & 0xFFFFFFFFFFFFFFFF
     )
-    proposal_rng, accept_rng, residual_rng = (
-        generator(4000000),
-        generator(2000000),
-        generator(3000000),
-    )
+    proposal_rng, accept_rng, residual_rng = (generator(4000000), generator(2000000), generator(3000000))
     stats = dict(
         target_denoiser_calls=0,
         accepted_steps=0,
@@ -99,18 +120,12 @@ def sample_gaussian(
         batch = len(active)
         levels = torch.arange(lookahead, device=device)[None]
         proposal_times = (t[:, None] - levels).clamp_min(1)
-        slope, intercept, std = coefficients(
-            beta, bars, previous, proposal_times, m[:, None], v[:, None]
-        )
+        slope, intercept, std = coefficients(beta, bars, previous, proposal_times, m[:, None], v[:, None])
         std = std * scale[active, None]
         valid = levels < proposed_count[:, None]
         slope = torch.where(valid[..., None], slope, torch.ones_like(slope))
-        noise = torch.randn(
-            intercept.shape, device=device, dtype=intercept.dtype, generator=proposal_rng
-        )
-        affine_intercept = torch.where(
-            valid[..., None], intercept + std * noise, torch.zeros_like(intercept)
-        )
+        noise = torch.randn(intercept.shape, device=device, dtype=intercept.dtype, generator=proposal_rng)
+        affine_intercept = torch.where(valid[..., None], intercept + std * noise, torch.zeros_like(intercept))
         proposals = affine_scan(slope, affine_intercept, x[active])
         vertices = torch.cat((x[active, None], proposals), 1)
         vertex_levels = torch.arange(lookahead + 1, device=device)[None]
@@ -124,7 +139,7 @@ def sample_gaussian(
         corrected = proposals.clone()
         accepted = torch.zeros_like(valid)
         if bool(valid.any()):
-            corrected[valid], accepted[valid] = coupling(
+            corrected[valid], accepted[valid] = cuda_couple(
                 proposals[valid],
                 proposal_means[valid],
                 std[valid],
@@ -165,9 +180,7 @@ def sample_gaussian(
         stats["verified_transitions"] += int(valid_vertex.sum())
     if not bool(torch.isfinite(x).all()):
         raise RuntimeError("Non-finite Gaussian speculative sample")
-    assert (
-        stats["accepted_steps"] + stats["corrected_steps"] + stats["bonus_steps"] == count * steps
-    )
+    assert stats["accepted_steps"] + stats["corrected_steps"] + stats["bonus_steps"] == count * steps
     stats.update(
         positions=count,
         native_denoiser_calls=steps,
@@ -203,57 +216,48 @@ class GaussianSampler:
         selected = groups[0]
         n = int(selected.sum())
         state = self.state
+        expanded = adapter.expand(selected)
+        c = features[0][expanded]
+
         z = self.draft.image(
             self.memory,
             adapter.expand(state.tokens),
             adapter.expand(state.mask),
-            adapter.expand(selected),
+            expanded,
             state.round_id,
             adapter.rounds,
             adapter.shape,
         ).flatten(0, 1)
-        feature = adapter.cfg * z[:n] + (1 - adapter.cfg) * z[n:] if adapter.factor == 2 else z
-        mean, variance = self.draft.gaussian(feature)
-        target_feature = features[0]
-        c = (
-            torch.cat(
-                (
-                    target_feature[: adapter.batch][selected],
-                    target_feature[adapter.batch :][selected],
-                )
-            )
-            if adapter.factor == 2
-            else target_feature[selected]
-        )
+        mean, variance = self.draft.gaussian(guided_features(z, n, adapter.cfg))
         initial, _ = bank.select(selected, adapter.cfg)
         head = adapter.target.mar.diffloss
-        diffusion = head.gen_diffusion
-
-        def target(x, t, positions):
-            paired = adapter.factor == 2
-            condition = torch.cat((c[:n][positions], c[n:][positions])) if paired else c[positions]
-            values, times = (torch.cat((x, x)), torch.cat((t, t))) if paired else (x, t)
-            model = head.net.forward_with_cfg if paired else head.net.forward
-            kwargs = dict(c=condition, cfg_scale=adapter.cfg) if paired else dict(c=condition)
-            p = diffusion.p_mean_variance(
-                model, values, times, clip_denoised=False, model_kwargs=kwargs
-            )
-            return p["mean"][: len(x)], p["variance"][: len(x)].sqrt()
+        target = target_kernel(head, c, adapter.cfg)
 
         namespace = f"UniDraft/GaussianKernel/v2/image={self.seed}/round={state.round_id}".encode()
         seed = int.from_bytes(hashlib.blake2b(namespace, digest_size=8).digest(), "little")
         sample, std, logs, stats = sample_gaussian(
-            diffusion, target, mean, variance, initial[:n], lookahead=self.lookahead, seed=seed
+            head.gen_diffusion,
+            target,
+            mean,
+            variance,
+            initial[:n],
+            lookahead=self.lookahead,
+            seed=seed,
         )
         adapter.stats["diffusion_calls"] += 1
         adapter.stats["inner_target_denoiser_calls"] = (
             adapter.stats.get("inner_target_denoiser_calls", 0) + stats["target_denoiser_calls"]
         )
-        adapter.stats["inner_shared_core_calls"] = (
-            adapter.stats.get("inner_shared_core_calls", 0) + 1
-        )
-        for key in ["accepted_steps", "corrected_steps", "bonus_steps", "verified_transitions"]:
+        adapter.stats["inner_shared_core_calls"] = adapter.stats.get("inner_shared_core_calls", 0) + 1
+        for key in (
+            "accepted_steps",
+            "corrected_steps",
+            "bonus_steps",
+            "verified_transitions",
+            "active_position_batches",
+        ):
             adapter.stats["inner_" + key] = adapter.stats.get("inner_" + key, 0) + stats[key]
         adapter.stats["inner_sampler"] = "calibrated_affine_gaussian_shared_v3"
         adapter.stats["inner_variance_head"] = "shared"
+        adapter.stats["inner_feature_source"] = "core"
         return [Distribution(sample, sample, std, logs)]

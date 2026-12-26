@@ -5,24 +5,35 @@ import sys
 from copy import copy
 from pathlib import Path
 
+from eval_pixel import DEFAULT_SAMPLES, load_prompts, output_paths
 from PIL import Image
 
 from . import native as bench
-from eval_pixel import DEFAULT_SAMPLES, load_prompts, output_paths
-from .inference import baseline_text, conditions, quality_image, repeat_conditions, seeded_image, text_call
+from .inference import (
+    baseline_text,
+    conditions,
+    quality_image,
+    repeat_conditions,
+    seeded_image,
+    text_call,
+)
+from .protocol import json_digest
 from .runtime import REPO, load_draft, load_target, write
 
 
-def evaluate_images(args):
+def load_models(args):
     target, metadata = load_target(args)
-    if not args.disable_acceleration and not args.draft_checkpoint:
-        raise ValueError("Image evaluation requires a trained draft or --disable-acceleration")
     draft = (
-        load_draft(target, args.draft_checkpoint, target_metadata=metadata)
-        if args.draft_checkpoint and not args.disable_acceleration
-        else None
+        None
+        if args.disable_acceleration
+        else load_draft(target, args.draft_checkpoint, target_metadata=metadata)
     )
-    draft_hash = bench.digest(args.draft_checkpoint) if args.draft_checkpoint else None
+    return target, metadata, draft
+
+
+def evaluate_images(args):
+    target, metadata, draft = load_models(args)
+    draft_hash = bench.digest(args.draft_checkpoint) if draft else None
     prompt_path = args.prompts or REPO / (
         "Benchmark/geneval/evaluation_metadata.jsonl"
         if args.benchmark == "geneval"
@@ -33,54 +44,53 @@ def evaluate_images(args):
         raise ValueError("Invalid image evaluation shard")
     if args.limit:
         rows = rows[: args.limit]
-    count = (
-        DEFAULT_SAMPLES[args.benchmark]
-        if args.samples_per_prompt is None
-        else args.samples_per_prompt
-    )
+    count = DEFAULT_SAMPLES[args.benchmark] if args.samples_per_prompt is None else args.samples_per_prompt
     if count < 1 or args.image_batch_size < 1:
         raise ValueError("samples_per_prompt must be positive")
     images = args.output_dir / "images"
     images.mkdir()
     # The existing score_pixel.py requires its standard manifest beside images.
     # Image layout alone was insufficient to run the scorer in the old V8 path.
-    write(
-        images.with_name(images.name + ".pixel_run.json"),
-        dict(
-            benchmark=args.benchmark,
-            checkpoint=str(args.target_checkpoint.resolve()),
-            prompts=str(prompt_path.resolve()),
-            prompts_sha256=bench.digest(prompt_path),
-            limit=args.limit or None,
-            samples_per_prompt=count,
-            image_size=args.image_size,
-            num_iter=args.rounds,
-            cfg=args.cfg,
-            seed=args.seed,
-            world_size=1,
-            batch_size=min(count, args.image_batch_size),
-            noise_layout="indexed batch dimension; seed per prompt/sample group; batch1 unchanged",
-            sampler="indexed_native" if args.disable_acceleration else "v8_" + args.image_mode,
-            shard_index=args.shard_index,
-            shard_count=args.shard_count,
-            inference_protocol=args.inference_protocol,
-            draft_checkpoint=str(args.draft_checkpoint),
-            draft_sha256=draft_hash,
-        ),
+    manifest_path = images.with_name(images.name + ".pixel_run.json")
+    manifest = dict(
+        benchmark=args.benchmark,
+        checkpoint=str(args.target_checkpoint.resolve()),
+        prompts=str(prompt_path.resolve()),
+        prompts_sha256=bench.digest(prompt_path),
+        limit=args.limit or None,
+        samples_per_prompt=count,
+        image_size=args.image_size,
+        num_iter=args.rounds,
+        cfg=args.cfg,
+        seed=args.seed,
+        world_size=1,
+        batch_size=min(count, args.image_batch_size),
+        noise_layout="indexed batch dimension; seed per prompt/sample group; batch1 unchanged",
+        diffusion_steps=args.diffusion_steps,
+        sampler="indexed_native" if args.disable_acceleration else "v8_" + args.image_mode,
+        shard_index=args.shard_index,
+        shard_count=args.shard_count,
+        inference_protocol=args.inference_protocol,
+        draft_checkpoint=str(args.draft_checkpoint),
+        draft_sha256=draft_hash,
     )
-    with (args.output_dir / "trace.jsonl").open("x") as stream:
+    trace_path = args.output_dir / "trace.jsonl"
+    write(manifest_path, manifest)
+    with trace_path.open("x") as stream:
         for index, row in enumerate(rows):
             if index % args.shard_count != args.shard_index:
                 continue
             paths = output_paths(args.benchmark, images, index, row, count)
             prompt = row["prompt"] if args.benchmark == "geneval" else row[1]
-            context = conditions(target, prompt, args.cfg)
+            context = None
             if args.benchmark == "geneval":
                 paths[0].parent.parent.mkdir(parents=True, exist_ok=True)
                 (paths[0].parent.parent / "metadata.jsonl").write_text(json.dumps(row) + "\n")
             for start in range(0, count, args.image_batch_size):
                 group = paths[start : start + args.image_batch_size]
                 seed = args.seed + index * 100000 + start
+                if context is None:
+                    context = conditions(target, prompt, args.cfg)
                 local = copy(args)
                 local.seed = seed
                 group_context = repeat_conditions(context, len(group), args.cfg)
@@ -97,8 +107,9 @@ def evaluate_images(args):
                         .cpu()
                         .numpy()
                     )
+                    frame = Image.fromarray(array)
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    Image.fromarray(array).save(path)
+                    frame.save(path)
                     stream.write(
                         json.dumps(
                             dict(
@@ -137,24 +148,13 @@ def evaluate_images(args):
 
 def evaluate_understanding(args):
     if args.judge and "MMVP" in args.datasets and args.limit and args.limit % 2:
-        raise ValueError(
-            "MMVP scoring requires complete question pairs; use an even --limit (for example 2)"
-        )
+        raise ValueError("MMVP scoring requires complete question pairs; use an even --limit (for example 2)")
     sys.path.insert(0, str(REPO / "Benchmark/VLMEvalKit"))
-    from vlmeval.vlm.harmon import Harmon as NativeAdapter
     from vlmeval.inference import infer_data_job
     from vlmeval.smp import get_pred_file_path
+    from vlmeval.vlm.harmon import Harmon as NativeAdapter
 
-    target, metadata = load_target(args)
-    if not args.disable_acceleration and not args.draft_checkpoint:
-        raise ValueError(
-            "Understanding evaluation requires a trained draft or --disable-acceleration"
-        )
-    draft = (
-        load_draft(target, args.draft_checkpoint, target_metadata=metadata)
-        if args.draft_checkpoint and not args.disable_acceleration
-        else None
-    )
+    target, metadata, draft = load_models(args)
 
     class Adapter(NativeAdapter):
         def __init__(self):
@@ -177,11 +177,15 @@ def evaluate_understanding(args):
                 pixels = self.process_image(image_path)
                 embeddings = bench.prepare_embeddings(target, pixels, prompt, args.image_size)
             if args.disable_acceleration:
-                ids = baseline_text(
-                    target, embeddings, args.fixed_tokens, target.tokenizer.eos_token_id
-                )
+                ids = baseline_text(target, embeddings, args.fixed_tokens, target.tokenizer.eos_token_id)
             else:
                 ids, _ = text_call(target, draft, embeddings, args, target.tokenizer.eos_token_id)
+            if getattr(args, "record_token_ids", False):
+                with (args.output_dir / "token_ids.jsonl").open("a") as stream:
+                    stream.write(
+                        json.dumps(dict(dataset=dataset, request=json_digest(message), ids=ids[0].tolist()))
+                        + "\n"
+                    )
             # Preserve the repository AR adapter's response processing.
             return (
                 target.tokenizer.decode(ids[0], skip_special_tokens=False)
@@ -202,6 +206,7 @@ def evaluate_understanding(args):
             backend=args.text_backend,
             native_prefix_tokens=args.text_native_prefix,
             disabled=args.disable_acceleration,
+            tree_nodes=args.tree_nodes,
         ),
     )
     for name in args.datasets:
@@ -228,6 +233,11 @@ def evaluate_understanding(args):
         if args.judge:
             report["datasets"][name].update(score_understanding(dataset, prediction, args))
         write(args.output_dir / "evaluation.json", report)
+    finalize_understanding(report)
+    write(args.output_dir / "evaluation.json", report)
+
+
+def finalize_understanding(report):
     primary = ("MMBench_DEV_EN", "RealWorldQA", "MMVP", "HallusionBench", "VSR-zeroshot")
     if all("primary_score_percent" in report["datasets"].get(name, {}) for name in primary):
         report["single_test_average_percent"] = (
@@ -239,7 +249,6 @@ def evaluate_understanding(args):
         }
         report["full_single_test"] = counts == dict(zip(primary, (4329, 765, 300, 951, 1222)))
     report["completed"] = True
-    write(args.output_dir / "evaluation.json", report)
 
 
 def evaluation_dataset(name):
@@ -267,13 +276,14 @@ def evaluation_dataset(name):
 
 def score_understanding(dataset, prediction, args):
     """Keep the historical Single-Test metrics and Hallusion image-only scope."""
-    from contextlib import ExitStack
     import os
+    from contextlib import ExitStack
     from unittest.mock import patch
+
     import pandas as pd
-    from vlmeval.smp import load, dump, get_intermediate_file_path
     from vlmeval.dataset import image_mcq, image_yorn
     from vlmeval.dataset.utils.judge_util import build_judge
+    from vlmeval.smp import dump, get_intermediate_file_path, load
 
     def strict_judge(**kwargs):
         model = build_judge(**kwargs)
@@ -307,9 +317,7 @@ def score_understanding(dataset, prediction, args):
                 subset = frame.loc[mask]
                 if subset.empty:
                     continue
-                path = str(
-                    Path(prediction).with_name(Path(prediction).stem + "_" + scope + ".xlsx")
-                )
+                path = str(Path(prediction).with_name(Path(prediction).stem + "_" + scope + ".xlsx"))
                 dump(subset, path)
                 # Reuse the full run's extracted answers, including judged Unknowns.
                 dump(
@@ -320,9 +328,7 @@ def score_understanding(dataset, prediction, args):
                 result[scope] = dict(samples=len(subset), metrics=scoped.to_dict(orient="records"))
                 if scope == "image_only":
                     result.update(
-                        primary_score_percent=float(
-                            scoped.loc[scoped["split"] == "Overall", "aAcc"].iloc[0]
-                        ),
+                        primary_score_percent=float(scoped.loc[scoped["split"] == "Overall", "aAcc"].iloc[0]),
                         primary_scope=scope,
                     )
         elif name == "MMBench_DEV_EN":

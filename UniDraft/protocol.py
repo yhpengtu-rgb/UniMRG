@@ -31,11 +31,14 @@ DEFAULTS = dict(
 )
 
 
+def provenance():
+    """Original source identity retained for reading/writing V8 U checkpoints."""
+    return json.loads(Path(__file__).with_name("upstream.lock.json").read_text())
+
+
 def json_digest(value):
     return hashlib.sha256(
-        json.dumps(
-            value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
-        ).encode()
+        json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode()
     ).hexdigest()
 
 
@@ -54,9 +57,7 @@ def validate_target(saved, current):
         )
     ]
     if missing or different:
-        raise ValueError(
-            f"Target identity mismatch or incomplete: {sorted(set(missing+different))}"
-        )
+        raise ValueError(f"Target identity mismatch or incomplete: {sorted(set(missing + different))}")
 
 
 def constants(image_mode="cspd"):
@@ -141,9 +142,6 @@ def validate_text_teacher(saved, current):
 
 
 def resolve_protocol(args, state=None):
-    if getattr(args, "text_backend", None) is None:
-        gaussian = state.get("draft_config", {}).get("gaussian_head", False) if state else False
-        args.text_backend = "tree" if gaussian else "parallel"
     saved = state.get("inference_protocol") if state else None
     if state and (state.get("format") != DRAFT_FORMAT or saved is None):
         raise ValueError(
@@ -157,9 +155,7 @@ def resolve_protocol(args, state=None):
     current = dict(constants(args.image_mode), **{key: getattr(args, key) for key in DEFAULTS})
     differences = validate_protocol(saved, current, True) if saved else {}
     if differences and not args.allow_protocol_override:
-        raise ValueError(
-            f"Inference protocol mismatch: {differences}; use --allow-protocol-override"
-        )
+        raise ValueError(f"Inference protocol mismatch: {differences}; use --allow-protocol-override")
     args.protocol_overrides = differences
     args.inference_protocol = current
     return current

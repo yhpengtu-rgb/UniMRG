@@ -3,10 +3,17 @@
 import hashlib
 import json
 from pathlib import Path
+
 import torch
+
 from .model import SharedDraft
-from .upstream import provenance
-from .protocol import DRAFT_FORMAT, json_digest, validate_target, validate_protocol
+from .protocol import (
+    DRAFT_FORMAT,
+    json_digest,
+    provenance,
+    validate_protocol,
+    validate_target,
+)
 
 EXPERIMENT = Path(__file__).resolve().parent
 REPO = EXPERIMENT.parent
@@ -14,11 +21,11 @@ HARMON = REPO / "Harmon"
 
 
 def write(path, value):
-    from .native import write as existing_write
-
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing_write(path, value)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+    temporary.replace(path)
 
 
 def normalize_model_config(value):
@@ -69,9 +76,7 @@ def state_digest(module):
     for name, value in sorted(full_target_state(module).items()):
         digest.update(name.encode())
         digest.update(str((tuple(value.shape), value.dtype)).encode())
-        digest.update(
-            memoryview(value.detach().reshape(-1).contiguous().view(torch.uint8).cpu().numpy())
-        )
+        digest.update(memoryview(value.detach().reshape(-1).contiguous().view(torch.uint8).cpu().numpy()))
     return digest.hexdigest()
 
 
@@ -95,10 +100,6 @@ def bind_target(model, metadata, args):
     )
 
 
-def draft_settings(args):
-    return dict(block_size=args.block_size)
-
-
 def load_draft(target, path=None, settings=None, target_metadata=None, *, training=False):
     state = torch.load(path, map_location="cpu", weights_only=False) if path else None
     if state and state.get("format") != DRAFT_FORMAT:
@@ -107,9 +108,7 @@ def load_draft(target, path=None, settings=None, target_metadata=None, *, traini
         raise ValueError("Draft source identity differs from the supported V8 lineage")
     if state:
         if target_metadata is None:
-            raise ValueError(
-                "Draft loading requires a complete target identity and inference protocol"
-            )
+            raise ValueError("Draft loading requires a complete target identity and inference protocol")
         validate_target(state["target"], target_metadata)
         differences = validate_protocol(
             state["inference_protocol"], target_metadata["inference_protocol"], True
